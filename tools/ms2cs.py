@@ -556,23 +556,31 @@ def vertex_store_run(lines, start, by_id, offsets, half, head=HEAD):
     return matches[:4 if len(matches) == 4 else 2 if len(matches) >= 2 else 1]
 
 
-def convert_cs(ll, info, vector_stores=True, index_only=False):
+def convert_cs(ll, info, vector_stores=True, index_only=False, depth_only=False):
     # Retry may execute the original body again. Do not duplicate external UAV side effects.
     if re.search(r'call[^\n]*@dx\.op\.(?:rawBufferStore|bufferStore|textureStore|textureStoreSample|'
                  r'atomicBinOp|atomicCompareExchange|bufferUpdateCounter)\b', ll):
         raise Unsupported('retry cannot replay shader UAV side effects')
-    outputs, half = info['outputs'], info.get('half', set())
+    all_outputs = info['outputs']
+    by_id = {i: el for i, el in enumerate(all_outputs)}
+    if depth_only:
+        outputs = [el for el in all_outputs if el['name'].upper() == 'SV_POSITION']
+        kept_ids = {i for i, el in enumerate(all_outputs) if el['name'].upper() == 'SV_POSITION'}
+        half = set()
+    else:
+        outputs = all_outputs
+        kept_ids = set(by_id)
+        half = info.get('half', set())
     stride = GROUP_REC if index_only else stride_of(outputs, half)
-    by_id = {i: el for i, el in enumerate(outputs)}
     offsets = packed_offsets(outputs, half)
-    prims = info['prims']
-    prim_ids = {i: el for i, el in enumerate(prims)}
+    prim_ids = {i: el for i, el in enumerate(info['prims'])}
+    prims = [el for el in info['prims'] if el['kind'] == KIND_CULL] if depth_only else info['prims']
     attrs = [el for el in prims if el['kind'] != KIND_CULL]
     rec_offsets = {k: 4 + v for k, v in packed_offsets(attrs).items()}
     if attrs and 4 + stride_of(attrs) > stride:
         raise Unsupported('per-primitive record larger than a vertex')
     nwords = (info['max_prims'] + 31) // 32
-
+          
     out, label, n = [], None, 0
     skipped_stores = set()
     in_fn = False
@@ -714,8 +722,8 @@ def convert_cs(ll, info, vector_stores=True, index_only=False):
                 continue
             if split_label is None:
                 raise Unsupported('StoreVertexOutput before SetMeshOutputCounts')
-            if index_only:
-                continue  # the VS computes the vertex; the driver removes the now-dead math
+            if index_only or (depth_only and int(m.group(2)) not in kept_ids):
+                continue  # the driver removes the now-dead math
             ty, sig, row, col, val, vert = m.groups()
             if not row.isdigit():
                 raise Unsupported('dynamic output row: ' + line.strip())
@@ -757,6 +765,8 @@ def convert_cs(ll, info, vector_stores=True, index_only=False):
             if not row.isdigit():
                 raise Unsupported('dynamic output row: ' + line.strip())
             el = prim_ids[int(sig)]
+            if depth_only and el['kind'] != KIND_CULL:
+                continue
             n += 1
             p = '%%emu.p%d.' % n
             if el['kind'] == KIND_CULL:
@@ -1136,9 +1146,11 @@ def main():
         data = data[data.find(b'DXBC'):]
         h = data[4:20].hex()
         tmp = os.path.join(outdir, h)
-        temps = [tmp + ext for ext in ('.dxil', '.ms.ll', '.cs.ll', '.vs.hlsl', '.vs.ll', '.csi.ll', '.vsi.ll')]
+        temps = [tmp + ext for ext in ('.dxil', '.ms.ll', '.cs.ll', '.vs.hlsl', '.vs.ll',
+                                        '.csi.ll', '.vsi.ll', '.csd.ll', '.vsd.hlsl', '.vsd.ll')]
         pair_i = [tmp + '.emu%s%di.cso' % (s, VER) for s in ('cs', 'vs')]
-        for stale in pair_i:  # never leave an old index-only pair beside a new normal one
+        pair_d = [tmp + '.emu%s%dd.cso' % (s, VER) for s in ('cs', 'vs')]
+        for stale in pair_i + pair_d:  # never leave stale optional pairs beside a new normal one
             if os.path.exists(stale): os.remove(stale)
         try:
             open(tmp + '.dxil', 'wb').write(data)
@@ -1175,6 +1187,25 @@ def main():
                                                                                   sig_key(vs_out)))
             print('%s -> %s.emucs%d.cso + .emuvs%d.cso (stride %d)' % (path, h, VER, VER,
                                                                      stride_of(info['outputs'], info['half'])))
+          pos_outputs = [el for el in info['outputs'] if el['name'].upper() == 'SV_POSITION']
+            if pos_outputs and (len(pos_outputs) < len(info['outputs']) or attrs):
+                try:
+                    open(tmp + '.csd.ll', 'w').write(convert_cs(ll, info, depth_only=True))
+                    subprocess.run([os.path.join(BIN, 'dxilasm.exe'), tmp + '.csd.ll', pair_d[0]], check=True)
+                    open(tmp + '.vsd.hlsl', 'w').write(vs_source(pos_outputs))
+                    subprocess.run([dxc, '-nologo', '-T', 'vs_6_6', '-Fo', pair_d[1], '-Fc', tmp + '.vsd.ll',
+                                    tmp + '.vsd.hlsl'], check=True)
+                    vsd = open(tmp + '.vsd.ll').read()
+                    vdn = md_nodes(vsd)
+                    vde = md_ops(vdn[int(re.search(r'^!dx\.entryPoints = !\{!(\d+)\}$', vsd, re.M).group(1))])
+                    vsd_out = signature(vdn, md_ops(vdn[int(vde[2][1:])])[1])
+                    if sig_key(vsd_out) != sig_key(pos_outputs):
+                        raise Unsupported('depth-only VS signature differs')
+                    print('  + depth-only pair (stride %d)' % stride_of(pos_outputs))
+                except (Unsupported, subprocess.CalledProcessError) as e:
+                    print('  depth-only skipped: %s' % e)
+                    for p in pair_d:
+                        if os.path.exists(p): os.remove(p)
             if index_only:
                 try:
                     index_only_check(ll, info)
