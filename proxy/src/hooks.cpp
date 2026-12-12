@@ -950,7 +950,9 @@ static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, co
     }
     ++g_emuPsoCount;
     ++s_psoEmu;
-    if (FirstTime("EM", ms)) Log("mesh emulation MS=%s: PSO %p%s", ms.s, gfx, idxOnly ? " (index-only)" : "");
+    if (FirstTime("EM", ms))
+        Log("mesh emulation MS=%s: PSO %p%s", ms.s, gfx,
+            idxOnly ? " (index-only)" : depthOnly ? " (depth-only)" : "");
     // Debug: depth/target state of each emulated PSO, and its PS saved to legacygpu_dump\.
     if (g_cfg.meshUsageDiagnostics) {
         const unsigned char* b = s.data();
