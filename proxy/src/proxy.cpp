@@ -88,13 +88,42 @@ extern "C" void* ResolveExport(int index) {
 extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel,
                                                   REFIID riid, void** device) {
     using Fn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-    static Fn real = (Fn)GetProcAddress(RealD3D12(), "D3D12CreateDevice");
+    static Fn real = reinterpret_cast<Fn>(GetProcAddress(RealD3D12(), "D3D12CreateDevice"));
+    if (!real) return E_FAIL;
+
+    // Maximum feature level supported by D3D12 hardware.
+    static constexpr D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_12_2,
+        D3D_FEATURE_LEVEL_12_1,
+        D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0
+    };
+
+    D3D_FEATURE_LEVEL hardwareLevel = static_cast<D3D_FEATURE_LEVEL>(0);
+    for (D3D_FEATURE_LEVEL level : levels) {
+        HRESULT test = real(adapter, level, __uuidof(ID3D12Device), nullptr);
+        if (SUCCEEDED(test)) {
+            hardwareLevel = level;
+            break;
+        }
+    }
+
+    if (!hardwareLevel) {
+        Log("D3D12: Hardware feature-level detection failed");
+        return E_FAIL;
+    }
+
+    // Clamp requested feature level to hardware capability.
     D3D_FEATURE_LEVEL level = minLevel;
-    if (level > D3D_FEATURE_LEVEL_12_1) level = D3D_FEATURE_LEVEL_12_1;
+    if (level > hardwareLevel) level = hardwareLevel;
+
     HRESULT hr = real(adapter, level, riid, device);
-    Log("D3D12CreateDevice(adapter=%p, fl=0x%x -> 0x%x, out=%p) = 0x%08lx", adapter, minLevel, level,
-        device, hr);
-    if (SUCCEEDED(hr) && device && *device) InstallDeviceHooks((IUnknown*)*device);
+    Log("D3D12CreateDevice(adapter=%p, requested=0x%x, hardware=0x%x, final=0x%x, out=%p) = 0x%08lx",
+        adapter, static_cast<unsigned>(minLevel), static_cast<unsigned>(hardwareLevel),
+        static_cast<unsigned>(level), device, static_cast<unsigned long>(hr));
+
+    if (SUCCEEDED(hr) && device && *device) InstallDeviceHooks(static_cast<IUnknown*>(*device));
     return hr;
 }
 
