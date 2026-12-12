@@ -1,0 +1,80 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release zip version label (default: dev-<run number>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # only used to attach the zip to a GitHub release on v* tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Fails fast on a typo in the converters before the longer C++ build starts.
+      - name: Check Python tools
+        shell: bash
+        run: python -m py_compile tools/ms2cs.py tools/build_shaders.py tools/fix16.py tools/package_release.py
+
+      # CMake downloads the DXC release into tools/dxc-1.9.2609 when it is missing (dxilasm is rebuilt every run).
+      - name: Cache DXC
+        uses: actions/cache@v4
+        with:
+          path: tools/dxc-1.9.2609
+          key: dxc-1.9.2609-${{ hashFiles('proxy/CMakeLists.txt') }}
+
+      # build.cmd finds Visual Studio with vswhere, calls vcvars64 and configures CMake with -G Ninja.
+      - name: Install Ninja
+        shell: bash
+        run: python -m pip install ninja
+
+      # Builds d3d12.dll, dxilasm (into tools/dxc-1.9.2609/bin/x64, with the DXC release it downloads) and the
+      # proxytest harness, whose fixtures run ms2cs.py/fix16.py. proxytest needs a GPU, so it is only built.
+      - name: Build proxy (proxy\build.cmd)
+        shell: cmd
+        run: call proxy\build.cmd
+
+      - name: Decide version label
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then v="${{ github.event.inputs.version }}"
+          else v="dev-${{ github.run_number }}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Package release zip
+        shell: bash
+        run: python tools/package_release.py "${{ steps.ver.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LegacyGPUCompat-${{ steps.ver.outputs.version }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Attach to GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.sha256
