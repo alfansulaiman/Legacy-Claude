@@ -45,13 +45,22 @@
 # the source vertex, then the attributes. The triangle's first index is REC_FLAG | record, and
 # the vertex shader reads the record for such indices (attributes are 0 on the other vertices).
 #
+# Index-only pair (--index-only), <hash>.emucs7i.cso / .emuvs7i.cso, written NEXT TO the normal pair:
+# the CS writes only indices (group slot * maxVerts + local vertex) and a 12-byte group ID per slot at
+# the start of the vertex region; the VS is the mesh shader's own body, run for thread
+# SV_VertexID % maxVerts of that group. Only valid when every vertex output is written by the thread
+# with the same index, with no groupshared, payload, wave ops or per-primitive outputs. The VS reads
+# the mesh shader's resources, so the proxy must make the root signature visible to the vertex stage,
+# and should fall back to the normal pair when the index-only PSO cannot be created. Header offset 20
+# then counts group slots and offset 44 holds 12.
+#
 # Supported mesh shaders: triangle topology, SetMeshOutputCounts called once, one ret, constant
 # output rows. 16-bit Buffer<half> loads are converted as in fix16.py.
 # Half storage uses SM5 legacy conversion intrinsics, not native 16-bit arithmetic. Only adjacent
 # same-vertex writes with already-half values and exactly representable constants are selected;
 # finite values retain their original precision. NaN payload identity is not guaranteed.
-# usage: ms2cs.py [--keep] outdir shader.(bin|dxil)...
-import os, re, struct, subprocess, sys
+# usage: ms2cs.py [--keep] [--index-only] outdir shader.(bin|dxil)...
+import collections, os, re, struct, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fix16
@@ -60,6 +69,7 @@ BIN = fix16.BIN
 HDR_IB, HDR_LAYOUT, HDR_STRIDE = 112, 32, 44
 HDR_VREQ, HDR_MODE, HDR_LOST, LIST_DESC = 24, 48, 52, 80
 TRASH = 64
+GROUP_REC = 12  # index-only: bytes per group slot (SV_GroupID)
 HEAD = 16  # bytes of each vertex record in its block's first array (a float4 position in the usual layout)
 VER = 7  # pair name version: <hash>.emucs7.cso / .emuvs7.cso
 KIND_CULL = 30  # SV_CullPrimitive
@@ -119,7 +129,7 @@ def entry_info(ll):
         threads *= int(x.split()[1])
     return dict(nodes=nodes, entry=entry, e=e, tags_ref=int(e[4][1:]), tags=tags, numthreads=ms[0],
                 res_ref=int(e[3][1:]) if e[3] != 'null' else None, outputs=signature(nodes, sigs[1]),
-                prims=prims, threads=threads, max_prims=int(ms[2].split()[1]))
+                prims=prims, threads=threads, max_prims=int(ms[2].split()[1]), max_verts=int(ms[1].split()[1]))
 
 
 def stride_of(outputs, half=()):
@@ -546,13 +556,13 @@ def vertex_store_run(lines, start, by_id, offsets, half, head=HEAD):
     return matches[:4 if len(matches) == 4 else 2 if len(matches) >= 2 else 1]
 
 
-def convert_cs(ll, info, vector_stores=True):
+def convert_cs(ll, info, vector_stores=True, index_only=False):
     # Retry may execute the original body again. Do not duplicate external UAV side effects.
     if re.search(r'call[^\n]*@dx\.op\.(?:rawBufferStore|bufferStore|textureStore|textureStoreSample|'
                  r'atomicBinOp|atomicCompareExchange|bufferUpdateCounter)\b', ll):
         raise Unsupported('retry cannot replay shader UAV side effects')
     outputs, half = info['outputs'], info.get('half', set())
-    stride = stride_of(outputs, half)
+    stride = GROUP_REC if index_only else stride_of(outputs, half)
     by_id = {i: el for i, el in enumerate(outputs)}
     offsets = packed_offsets(outputs, half)
     prims = info['prims']
@@ -584,8 +594,7 @@ def convert_cs(ll, info, vector_stores=True):
                     '  %emu.icap = extractvalue %dx.types.ResRet.i32 %emu.hdr, 0',
                     '  %emu.vboff = extractvalue %dx.types.ResRet.i32 %emu.hdr, 1',
                     '  %emu.vbbytes = extractvalue %dx.types.ResRet.i32 %emu.hdr, 2',
-                    '  %%emu.vblocks = udiv i32 %%emu.vbbytes, %d' % (32 * stride),
-                    '  %emu.vcap = shl i32 %emu.vblocks, 5',
+                    ] + vertex_capacity(info, stride, index_only) + [
                     '  %emu.icapm2 = add i32 %emu.icap, -2',
                     '  %%emu.ihdr = call %%dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %%dx.types.Handle %%emu.h, '
                     'i32 %d, i32 undef, i8 1, i32 4)' % HDR_IB,
@@ -621,13 +630,14 @@ def convert_cs(ll, info, vector_stores=True):
                 out += alloc_prims(nv, np_, stride, bool(attrs), nwords)
                 continue
             # Vertices first; the indices only when they fit, so drawn index ranges stay contiguous from 0.
+            cnt = '1' if index_only else nv  # index-only allocates one group slot instead of vertices
             out += ['  %emu.t0 = icmp eq i32 %emu.tid, 0',
                     '  br i1 %emu.t0, label %emu.alloc, label %emu.join',
                     '',
                     'emu.alloc:',
                     '  %%emu.ni = mul i32 %s, 3' % np_,
-                    atomic_add('%emu.va', 20, nv),
-                    '  %%emu.ve = add i32 %%emu.va, %s' % nv,
+                    atomic_add('%emu.va', 20, cnt),
+                    '  %%emu.ve = add i32 %%emu.va, %s' % cnt,
                     '  %emu.vfit = icmp ule i32 %emu.ve, %emu.vcap',
                     '  br i1 %emu.vfit, label %emu.ialloc, label %emu.vfail',
                     '',
@@ -648,6 +658,7 @@ def convert_cs(ll, info, vector_stores=True):
                     'emu.alloc.done:',
                     '  %emu.ok = phi i32 [ 1, %emu.drawn ], [ 0, %emu.q.done ]',
                     '  %emu.iav = phi i32 [ %emu.ia, %emu.drawn ], [ 0, %emu.q.done ]',
+                    ] + (group_record() if index_only else []) + [
                     '  call void @dx.op.rawBufferStore.i32(i32 140, %%dx.types.Handle %%emu.h, i32 %d, i32 undef, '
                     'i32 %d, i32 undef, i32 undef, i32 undef, i8 1, i32 4)' % (HDR_STRIDE, stride),
                     '  store i32 %emu.va, i32 addrspace(3)* @emu.gsV, align 4',
@@ -660,8 +671,10 @@ def convert_cs(ll, info, vector_stores=True):
                     '  %emu.vbase = load i32, i32 addrspace(3)* @emu.gsV, align 4',
                     '  %emu.ibase = load i32, i32 addrspace(3)* @emu.gsI, align 4',
                     '  %emu.okv = load i32, i32 addrspace(3)* @emu.gsOk, align 4',
-                    '  %%emu.vend = add i32 %%emu.vbase, %s' % nv,
+                    '  %%emu.vend = add i32 %%emu.vbase, %s' % cnt,
                     '  %emu.vok = icmp ule i32 %emu.vend, %emu.vcap'] + run_or_exit()
+            if index_only:
+                out.append('  %%emu.vfirst = mul i32 %%emu.vbase, %d' % info['max_verts'])
             ends[label] = 'emu.run'
             continue
 
@@ -689,7 +702,7 @@ def convert_cs(ll, info, vector_stores=True):
             for k in range(3):
                 out += ['  %sa%d = add i32 %sm, %%emu.ibo%d' % (p, k, p, k),
                         '  %ss%d = select i1 %sok, i32 %sa%d, i32 %d' % (p, k, p, p, k, TRASH),
-                        '  %sv%d = add i32 %%emu.vbase, %s' % (p, k, m.group(2 + k)),
+                        '  %sv%d = add i32 %%emu.%s, %s' % (p, k, 'vfirst' if index_only else 'vbase', m.group(2 + k)),
                         '  %sx%d = select i1 %%emu.vok, i32 %sv%d, i32 0' % (p, k, p, k),
                         '  call void @dx.op.rawBufferStore.i32(i32 140, %%dx.types.Handle %%emu.h, i32 %ss%d, i32 undef, '
                         'i32 %sx%d, i32 undef, i32 undef, i32 undef, i8 1, i32 4)' % (p, k, p, k)]
@@ -701,6 +714,8 @@ def convert_cs(ll, info, vector_stores=True):
                 continue
             if split_label is None:
                 raise Unsupported('StoreVertexOutput before SetMeshOutputCounts')
+            if index_only:
+                continue  # the VS computes the vertex; the driver removes the now-dead math
             ty, sig, row, col, val, vert = m.groups()
             if not row.isdigit():
                 raise Unsupported('dynamic output row: ' + line.strip())
@@ -872,6 +887,171 @@ def convert_cs(ll, info, vector_stores=True):
     return ll.rstrip('\n') + '\n' + '\n'.join(new_md) + '\n'
 
 
+def vertex_capacity(info, stride, index_only):
+    """IR defining %emu.vcap: vertex records (whole blocks of 32), or group slots when index-only."""
+    if not index_only:
+        return ['  %%emu.vblocks = udiv i32 %%emu.vbbytes, %d' % (32 * stride),
+                '  %emu.vcap = shl i32 %emu.vblocks, 5']
+    limit = 0x7fffffff // info['max_verts']  # keeps slot * maxVerts + vertex below bit 31
+    return ['  %%emu.slots = udiv i32 %%emu.vbbytes, %d' % GROUP_REC,
+            '  %%emu.sbig = icmp ugt i32 %%emu.slots, %d' % limit,
+            '  %%emu.vcap = select i1 %%emu.sbig, i32 %d, i32 %%emu.slots' % limit]
+
+
+def group_record():
+    """Thread 0, index-only: store SV_GroupID at the group's slot (to the trash slot if it didn't fit)."""
+    return ['  %%emu.ta0 = mul i32 %%emu.va, %d' % GROUP_REC,
+            '  %emu.ta1 = add i32 %emu.ta0, %emu.vboff',
+            '  %%emu.ta = select i1 %%emu.vfit, i32 %%emu.ta1, i32 %d' % TRASH,
+            '  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.h, i32 %emu.ta, i32 undef, '
+            'i32 %emu.g0, i32 %emu.g1, i32 %emu.g2, i32 undef, i8 7, i32 4)']
+
+
+def index_only_check(ll, info):
+    """Raises Unsupported unless the body can run once per vertex, as the thread with that vertex's index."""
+    if info['prims']:
+        raise Unsupported('per-primitive outputs / culling')
+    if 'addrspace(3)' in ll:
+        raise Unsupported('groupshared')
+    m = re.search(r'call[^\n]*@dx\.op\.(wave\w+|quad\w+|getMeshPayload|barrier|threadId)\b', ll)
+    if m:
+        raise Unsupported('uses ' + m.group(1))
+    x, y, z = (int(v.split()[1]) for v in md_ops(info['nodes'][int(info['numthreads'][1:])]))
+    own = set(re.findall(r'^  (%[\w.]+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(i32 96\)', ll, re.M))
+    if y == z == 1:
+        own |= set(re.findall(r'^  (%[\w.]+) = call i32 @dx\.op\.threadIdInGroup\.i32\(i32 95, i32 0\)', ll, re.M))
+    for line in ll.split('\n'):
+        if '@dx.op.storeVertexOutput.' in line and not line.startswith('declare '):
+            m = VERTEX_STORE.match(line)
+            if not m:
+                raise Unsupported('unhandled vertex store type')
+            if m.group(6) not in own:
+                raise Unsupported('vertex index is not the thread index (loop or remapped output)')
+            if not m.group(3).isdigit():
+                raise Unsupported('dynamic output row')
+    return x, y, z
+
+
+def convert_vs(ll, info):
+    """The mesh shader body as a vertex shader (index-only pair)."""
+    x, y, _ = index_only_check(ll, info)
+    V = info['max_verts']
+    out, in_fn = [], False
+    for line in ll.split('\n'):
+        if line.startswith('define void @'):
+            in_fn = True
+            out += [line,
+                    '  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)',
+                    '  %%emu.slot = udiv i32 %%emu.vid, %d' % V,
+                    '  %%emu.t = urem i32 %%emu.vid, %d' % V,
+                    '  %emu.h0 = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, '
+                    '%dx.types.ResBind { i32 0, i32 0, i32 999, i8 0 }, i32 0, i1 false)',
+                    '  %emu.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.h0, '
+                    '%dx.types.ResourceProperties { i32 11, i32 0 })',
+                    '  %%emu.ga = mul i32 %%emu.slot, %d' % GROUP_REC,
+                    '  %emu.gr = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %emu.h, '
+                    'i32 %emu.ga, i32 undef, i8 7, i32 4)']
+            out += ['  %%emu.g%d = extractvalue %%dx.types.ResRet.i32 %%emu.gr, %d' % (c, c) for c in range(3)]
+            continue
+        if in_fn and line == '}':
+            in_fn = False
+        if not in_fn:
+            out.append(line)
+            continue
+        m = re.match(r'^  (%[\w.]+) = call i32 @dx\.op\.groupId\.i32\(i32 94, i32 (.+?)\)', line)
+        if m:
+            if m.group(2) not in ('0', '1', '2'):
+                raise Unsupported('dynamic SV_GroupID component')
+            out.append('  %s = add i32 %%emu.g%s, 0' % m.groups())
+            continue
+        m = re.match(r'^  (%[\w.]+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(', line)
+        if m:
+            out.append('  %s = add i32 %%emu.t, 0' % m.group(1))
+            continue
+        m = re.match(r'^  (%([\w.]+)) = call i32 @dx\.op\.threadIdInGroup\.i32\(i32 95, i32 ([012])\)', line)
+        if m:
+            name, num, c = m.groups()
+            if c == '0':
+                out.append('  %s = urem i32 %%emu.t, %d' % (name, x))
+            else:
+                tmp = '%%emu.tg%s' % num
+                out.append('  %s = udiv i32 %%emu.t, %d' % (tmp, x if c == '1' else x * y))
+                out.append('  %s = urem i32 %s, %d' % (name, tmp, y) if c == '1' else '  %s = add i32 %s, 0' % (name, tmp))
+            continue
+        if re.search(r'@dx\.op\.(setMeshOutputCounts|emitIndices)\b', line):
+            continue
+        m = VERTEX_STORE.match(line)
+        if m:
+            ty, sig, row, col, val, _ = m.groups()
+            out.append('  call void @dx.op.storeOutput.%s(i32 5, i32 %s, i32 %s, i8 %s, %s %s)'
+                       % (ty, sig, row, col, 'float' if ty == 'f32' else 'i32', val))
+            continue
+        out.append(line)
+    ll = '\n'.join(out)
+
+    # Declarations: drop the dx.op ones that are no longer called, add the new ones.
+    for decl in re.findall(r'^declare [^\n]*@dx\.op\.[^\n]*$', ll, re.M):
+        name = re.search(r'(@dx\.op\.[\w.]+)\(', decl).group(1)
+        if ll.count(name + '(') == 1:
+            ll = ll.replace(decl + '\n', '')
+    decls = {'loadInput.i32': 'declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) nounwind readnone',
+             'storeOutput.f32': 'declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) nounwind',
+             'storeOutput.i32': 'declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) nounwind',
+             'createHandleFromBinding': 'declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, '
+                                        '%dx.types.ResBind, i32, i1) nounwind readnone',
+             'annotateHandle': 'declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, '
+                               '%dx.types.ResourceProperties) nounwind readnone',
+             'rawBufferLoad.i32': 'declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, '
+                                  'i8, i32) nounwind readonly'}
+    add = [d for k, d in decls.items() if '@dx.op.%s(' % k in ll and not re.search(
+        r'^declare [^\n]*@dx\.op\.%s\(' % re.escape(k), ll, re.M)]
+    ll = ll.replace('\nattributes #', '\n' + '\n'.join(add) + '\n\nattributes #', 1)
+    types = {'dx.types.Handle': '{ i8* }', 'dx.types.ResBind': '{ i32, i32, i32, i8 }',
+             'dx.types.ResourceProperties': '{ i32, i32 }', 'dx.types.ResRet.i32': '{ i32, i32, i32, i32, i32 }',
+             'struct.ByteAddressBuffer': '{ i32 }'}
+    add_types = ['%%%s = type %s' % (name, body) for name, body in types.items()
+                 if not re.search(r'^%%%s = type ' % re.escape(name), ll, re.M)]
+    ll = ll.replace('\ndefine void @', '\n' + '\n'.join(add_types) + '\n\ndefine void @', 1)
+
+    # Metadata: vs stage, SV_VertexID input, the mesh outputs unchanged, the group table SRV.
+    nodes = info['nodes']
+    nxt = max(int(i) for i in re.findall(r'^!(\d+) = ', ll, re.M)) + 1
+    ll = re.sub(r'^!dx\.viewIdState = .*\n', '', ll, flags=re.M)
+    ll = ll.replace('!{!"ms", i32 6,', '!{!"vs", i32 6,')
+    sigs = md_ops(nodes[int(info['e'][2][1:])])
+    res = md_ops(nodes[info['res_ref']]) if info['res_ref'] is not None else ['null'] * 4
+    srv_ids = md_ops(nodes[int(res[0][1:])]) if res[0] != 'null' else []
+    new_md = ['!%d = !{i32 0, !"SV_VertexID", i8 5, i8 1, !%d, i8 0, i32 1, i8 1, i32 0, i8 0, null}' % (nxt, nxt + 1),
+              '!%d = !{i32 0}' % (nxt + 1),
+              '!%d = !{!%d}' % (nxt + 2, nxt),
+              '!%d = !{!%d, %s, null}' % (nxt + 3, nxt + 2, sigs[1]),
+              '!%d = !{i32 %d, %%struct.ByteAddressBuffer* undef, !"", i32 999, i32 0, i32 1, i32 11, i32 0, null}'
+              % (nxt + 4, len(srv_ids))]
+    e = list(info['e'])
+    e[2] = '!%d' % (nxt + 3)
+    if res[0] == 'null':
+        res[0] = '!%d' % (nxt + 5)
+        new_md.append('!%d = !{!%d}' % (nxt + 5, nxt + 4))
+    else:
+        ll = re.sub(r'^%s = !\{.*\}$' % res[0], '%s = !{%s}' % (res[0], ', '.join(srv_ids + ['!%d' % (nxt + 4)])), ll,
+                    flags=re.M)
+    if info['res_ref'] is None:
+        e[3] = '!%d' % (nxt + 6)
+        new_md += ['!%d = !{%s}' % (nxt + 6, ', '.join(res)), '!dx.resources = !{!%d}' % (nxt + 6)]
+    else:
+        ll = re.sub(r'^!%d = !\{.*\}$' % info['res_ref'], '!%d = !{%s}' % (info['res_ref'], ', '.join(res)), ll,
+                    flags=re.M)
+    ll = re.sub(r'^!%d = !\{.*\}$' % info['entry'], '!%d = !{%s}' % (info['entry'], ', '.join(e)), ll, flags=re.M)
+    tags = list(info['tags'])
+    pairs = [(tags[i], tags[i + 1]) for i in range(0, len(tags), 2) if tags[i] != 'i32 9']
+    if not any(k == 'i32 0' for k, _ in pairs):
+        pairs.insert(0, ('i32 0', 'i64 0'))
+    tags = [t for k, v in pairs for t in (k, 'i64 %d' % (int(v.split()[1]) | 0x10) if k == 'i32 0' else v)]
+    ll = re.sub(r'^!%d = !\{.*\}$' % info['tags_ref'], '!%d = !{%s}' % (info['tags_ref'], ', '.join(tags)), ll,
+                flags=re.M)
+    return ll.rstrip('\n') + '\n' + '\n'.join(new_md) + '\n'
+
+
 def vs_source(outputs, attrs=(), half=()):
     """Fetch VS. Per-primitive attributes follow the vertex fields, as in the pixel shaders' input structs; they
     are read from the record a REC_FLAG index points at (the provoking vertex) and are 0 elsewhere."""
@@ -941,8 +1121,12 @@ def sig_key(outputs):
 
 def main():
     args = sys.argv[1:]
-    keep = args[0] == '--keep'
-    if keep: args = args[1:]
+    keep = index_only = False
+    while args and args[0].startswith('--'):
+        keep |= args[0] == '--keep'
+        index_only |= args[0] == '--index-only'
+        args = args[1:]
+    fast, reasons = 0, collections.Counter()
     outdir = args[0]
     os.makedirs(outdir, exist_ok=True)
     dxc = os.path.join(BIN, 'dxc.exe')
@@ -952,7 +1136,10 @@ def main():
         data = data[data.find(b'DXBC'):]
         h = data[4:20].hex()
         tmp = os.path.join(outdir, h)
-        temps = [tmp + ext for ext in ('.dxil', '.ms.ll', '.cs.ll', '.vs.hlsl', '.vs.ll')]
+        temps = [tmp + ext for ext in ('.dxil', '.ms.ll', '.cs.ll', '.vs.hlsl', '.vs.ll', '.csi.ll', '.vsi.ll')]
+        pair_i = [tmp + '.emu%s%di.cso' % (s, VER) for s in ('cs', 'vs')]
+        for stale in pair_i:  # never leave an old index-only pair beside a new normal one
+            if os.path.exists(stale): os.remove(stale)
         try:
             open(tmp + '.dxil', 'wb').write(data)
             ll = subprocess.run([dxc, '-dumpbin', tmp + '.dxil'], capture_output=True, text=True, check=True).stdout
@@ -988,6 +1175,20 @@ def main():
                                                                                   sig_key(vs_out)))
             print('%s -> %s.emucs%d.cso + .emuvs%d.cso (stride %d)' % (path, h, VER, VER,
                                                                      stride_of(info['outputs'], info['half'])))
+            if index_only:
+                try:
+                    index_only_check(ll, info)
+                    for src, text, dst in (('.csi.ll', convert_cs(ll, info, index_only=True), pair_i[0]),
+                                           ('.vsi.ll', convert_vs(ll, info), pair_i[1])):
+                        open(tmp + src, 'w').write(text)
+                        subprocess.run([os.path.join(BIN, 'dxilasm.exe'), tmp + src, dst], check=True)
+                    fast += 1
+                    print('  + index-only pair')
+                except (Unsupported, subprocess.CalledProcessError) as e:
+                    reasons[str(e)] += 1
+                    print('  index-only skipped: %s' % e)
+                    for p in pair_i:
+                        if os.path.exists(p): os.remove(p)
         except (Unsupported, ValueError, subprocess.CalledProcessError) as e:
             print('%s: %s' % (path, e), file=sys.stderr)
             failed += 1
@@ -997,6 +1198,10 @@ def main():
             if not keep:
                 for t in temps:
                     if os.path.exists(t): os.remove(t)
+    if index_only:
+        print('index-only: %d of %d converted shaders' % (fast, len(args) - 1 - failed))
+        for reason, count in reasons.most_common():
+            print('  %4d  %s' % (count, reason))
     sys.exit(1 if failed else 0)
 
 
