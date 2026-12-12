@@ -210,10 +210,15 @@ static bool FirstTime(const char* tag, const Hash& h) {
 // Loaded once before the first device is hooked and read-only afterwards.
 
 static std::unordered_map<std::string, std::vector<char>> g_replacements;
+// Index-only pairs (<MS hash>.emucs7i.cso / .emuvs7i.cso, ms2cs.py --index-only): the CS writes only indices and
+// a 12-byte group ID per slot, the VS runs the mesh shader body. legacygpu.ini [legacygpu] IndexOnlyMesh=0 disables.
+static bool g_indexOnly = true;
 
 static void LoadReplacementShaders() {
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     swprintf_s(dir, L"%slegacygpu_shaders\\", ProxyDir());
+    swprintf_s(path, L"%slegacygpu.ini", ProxyDir());
+    g_indexOnly = GetPrivateProfileIntW(L"legacygpu", L"IndexOnlyMesh", 1, path) != 0;
     swprintf_s(path, L"%s*.cso", dir);
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW(path, &fd);
@@ -242,7 +247,7 @@ static void LoadReplacementShaders() {
     }
     if (dropped) Log("ignored %zu older emulation shaders (current layout v7)", dropped);
     for (const auto& shader : g_replacements) s_replacementBytes += shader.second.size();
-    Log("loaded %zu replacement shaders", g_replacements.size());
+    Log("loaded %zu replacement shaders (IndexOnlyMesh=%d)", g_replacements.size(), (int)g_indexOnly);
 }
 
 // Without the converted shaders the game still runs but draws almost no world geometry; say so once.
@@ -300,6 +305,7 @@ static constexpr UINT kObsSlots = 16384;  // header readbacks awaiting their all
 struct EmuRS {
     ID3D12RootSignature* compute;
     UINT param;  // index of the VB SRV (graphics) and scratch UAV (compute)
+    bool meshOnVertex;  // the MS parameters are VERTEX-visible, so an index-only VS can read them
 };
 struct EmuRes;
 struct RetryState {
@@ -868,8 +874,6 @@ static void LogMemoryUsage() {
 static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, const size_t* val,
                             const D3D12_SHADER_BYTECODE* sh, const Hash& ms, REFIID riid, void** out) {
     const char* why = nullptr;
-    auto cs = g_replacements.find(std::string(ms.s) + ".emucs7");
-    auto vs = g_replacements.find(std::string(ms.s) + ".emuvs7");
     ID3D12RootSignature* rs = val[0] ? *(ID3D12RootSignature**)(s.data() + val[0]) : nullptr;
     EmuRS ers = {};
     {
@@ -877,32 +881,50 @@ static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, co
         auto it = g_emuRS.find(rs);
         if (it != g_emuRS.end()) ers = it->second;
     }
+    // Index-only pair first when the root signature lets the VS see the MS parameters; the normal pair if it is
+    // missing or its PSOs can't be created.
+    auto find = [&](const char* ver, bool vsStage) {
+        return g_replacements.find(std::string(ms.s) + (vsStage ? ".emuvs" : ".emucs") + ver);
+    };
+    auto csN = find("7", false), vsN = find("7", true), csI = find("7i", false), vsI = find("7i", true);
+    bool haveIdx = g_indexOnly && ers.meshOnVertex && csI != g_replacements.end() && vsI != g_replacements.end();
+    bool haveNormal = csN != g_replacements.end() && vsN != g_replacements.end();
     EmuRes* res = nullptr;
     ID3D12PipelineState *gfx = nullptr, *cpso = nullptr;
     HRESULT hr = E_FAIL;
-    if (cs == g_replacements.end() || vs == g_replacements.end()) why = "no converted shaders";
+    bool idxOnly = false;
+    if (!haveIdx && !haveNormal) why = "no converted shaders";
     else if (sh[24].pShaderBytecode) why = "has an amplification shader";
     else if (!ers.compute) why = "root signature has no emulation variant";
     else if (!(res = EmuResources(dev))) why = "no scratch resources";
-    if (!why) {
-        *(UINT*)(s.data() + val[25] - sizeof(void*)) = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;  // MS -> VS
-        *(D3D12_SHADER_BYTECODE*)(s.data() + val[25]) = {vs->second.data(), vs->second.size()};
-        if (val[19]) *(D3D12_CACHED_PIPELINE_STATE*)(s.data() + val[19]) = {};
+    for (int attempt = 0; !why && attempt < 2; ++attempt) {
+        idxOnly = haveIdx && attempt == 0;
+        if (!idxOnly && !haveNormal) { why = "index-only PSO failed"; break; }
+        auto& cs = idxOnly ? csI : csN;
+        auto& vs = idxOnly ? vsI : vsN;
+        std::vector<unsigned char> st = s;  // each attempt edits its own copy of the stream
+        *(UINT*)(st.data() + val[25] - sizeof(void*)) = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;  // MS -> VS
+        *(D3D12_SHADER_BYTECODE*)(st.data() + val[25]) = {vs->second.data(), vs->second.size()};
+        if (val[19]) *(D3D12_CACHED_PIPELINE_STATE*)(st.data() + val[19]) = {};
         if (val[14]) {
-            *(UINT*)(s.data() + val[14]) = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            *(UINT*)(st.data() + val[14]) = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         } else {
-            s.resize((s.size() + sizeof(void*) - 1) & ~(sizeof(void*) - 1));
+            st.resize((st.size() + sizeof(void*) - 1) & ~(sizeof(void*) - 1));
             UINT topo[2] ={D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE};
-            s.insert(s.end(), (unsigned char*)topo, (unsigned char*)(topo + 2));
+            st.insert(st.end(), (unsigned char*)topo, (unsigned char*)(topo + 2));
         }
-        D3D12_PIPELINE_STATE_STREAM_DESC gd = {s.size(), s.data()};
+        D3D12_PIPELINE_STATE_STREAM_DESC gd = {st.size(), st.data()};
         hr = o_CreatePipelineState(dev, &gd, IID_PPV_ARGS(&gfx));
-        if (FAILED(hr)) why = "graphics PSO failed";
-    }
-    if (!why) {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {ers.compute, {cs->second.data(), cs->second.size()}};
-        hr = o_CreateComputePipelineState(dev, &cd, IID_PPV_ARGS(&cpso));
-        if (FAILED(hr)) why = "compute PSO failed";
+        bool computeStage = false;
+        if (SUCCEEDED(hr)) {
+            computeStage = true;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {ers.compute, {cs->second.data(), cs->second.size()}};
+            hr = o_CreateComputePipelineState(dev, &cd, IID_PPV_ARGS(&cpso));
+            if (FAILED(hr)) { gfx->Release(); gfx = nullptr; }
+        }
+        if (SUCCEEDED(hr)) { s = std::move(st); break; }
+        if (idxOnly && FirstTime("EI", ms)) Log("mesh emulation MS=%s: index-only PSO failed (hr=0x%08lx), using normal pair", ms.s, hr);
+        if (!idxOnly) why = computeStage ? "compute PSO failed" : "graphics PSO failed";
     }
     if (why) {
         if (gfx) gfx->Release();
@@ -923,7 +945,7 @@ static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, co
     }
     ++g_emuPsoCount;
     ++s_psoEmu;
-    if (FirstTime("EM", ms)) Log("mesh emulation MS=%s: PSO %p", ms.s, gfx);
+    if (FirstTime("EM", ms)) Log("mesh emulation MS=%s: PSO %p%s", ms.s, gfx, idxOnly ? " (index-only)" : "");
     // Debug: depth/target state of each emulated PSO, and its PS saved to legacygpu_dump\.
     if (g_cfg.meshUsageDiagnostics) {
         const unsigned char* b = s.data();
@@ -1241,11 +1263,11 @@ static ID3D12RootSignature* CreateComputeRS(ID3D12Device* dev, UINT mask, D3D12_
     return rs;
 }
 
-static void RegisterEmuRS(void* created, ID3D12RootSignature* compute, UINT param) {
+static void RegisterEmuRS(void* created, ID3D12RootSignature* compute, UINT param, bool meshOnVertex) {
     ID3D12RootSignature* rs = nullptr;
     ((IUnknown*)created)->QueryInterface(IID_PPV_ARGS(&rs));  // this reference keeps it alive
     std::unique_lock<std::shared_mutex> lock(g_emuMutex);
-    if (rs && g_emuRS.emplace(rs, EmuRS{compute, param}).second) {
+    if (rs && g_emuRS.emplace(rs, EmuRS{compute, param, meshOnVertex}).second) {
         ++s_emuRootSignatures;
         return;
     }
@@ -1303,6 +1325,13 @@ static HRESULT RetryRootSignature(ID3D12Device* dev, UINT mask, const void* blob
     int nextSpare = 0;
     for (D3D12_SHADER_VISIBILITY from : {D3D12_SHADER_VISIBILITY_AMPLIFICATION, D3D12_SHADER_VISIBILITY_MESH}) {
         if (!(used & (1u << from))) continue;
+        // The index-only VS runs the mesh shader body, so MS parameters go to the VERTEX stage whenever no game
+        // parameter or sampler already uses it (their registers could collide); otherwise a spare stage as before.
+        if (from == D3D12_SHADER_VISIBILITY_MESH && g_indexOnly && !(used & (1u << D3D12_SHADER_VISIBILITY_VERTEX))) {
+            remap[from] = D3D12_SHADER_VISIBILITY_VERTEX;
+            d.Flags &= ~denyFlag[D3D12_SHADER_VISIBILITY_VERTEX];
+            continue;
+        }
         while (nextSpare < 3 && (used & (1u << spares[nextSpare]))) ++nextSpare;
         if (nextSpare == 3) {
             if (log) Log("  no spare stage left for visibility %d", from);
@@ -1357,7 +1386,7 @@ static HRESULT RetryRootSignature(ID3D12Device* dev, UINT mask, const void* blob
         if (err) err->Release();
         if (pass == 0 && SUCCEEDED(hr)) {
             if (requireEmulation) Log("registered proactive mesh emulation root signature");
-            RegisterEmuRS(*out, compute, param);
+            RegisterEmuRS(*out, compute, param, remap[D3D12_SHADER_VISIBILITY_MESH] == D3D12_SHADER_VISIBILITY_VERTEX);
             compute = nullptr;
             break;
         }
