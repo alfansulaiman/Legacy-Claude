@@ -9,7 +9,10 @@ Incremental: shaders whose outputs are already in outdir are kept, outputs of sh
 longer has are deleted, and everything is rebuilt when the converters change (converter.txt).
 The proxy runs this itself after a game update (proxy/src/generate.cpp).
 usage: build_shaders.py "<game dir>" outdir
+Mesh shaders that qualify also get an index-only pair (<hash>.emucs7i.cso / .emuvs7i.cso, see ms2cs.py
+--index-only), kept next to the normal one. LEGACYGPU_INDEX_ONLY=0 in the environment turns that off.
 """
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
@@ -30,6 +33,7 @@ ARCHIVES = ('End/Content/ShaderArchive-Global-PCD3D_SM6.ushaderbytecode',
             'End/Content/ShaderArchive-End-PCD3D_SM6.ushaderbytecode')
 KIND_CS, KIND_MS = 5, 13
 NATIVE_LOW_PRECISION = 0x40000  # SFI0 feature flag
+INDEX_ONLY = os.environ.get('LEGACYGPU_INDEX_ONLY', '1') != '0'
 
 
 class Reader:
@@ -143,6 +147,13 @@ def outputs(tool, digest):
     return [f'{digest}.cso']
 
 
+def optional_outputs(tool, digest):
+    """Written only for the mesh shaders that qualify; never required, but never pruned either."""
+    if tool == 'ms2cs.py' and INDEX_ONLY:
+        return [f'{digest}.emucs{ms2cs.VER}i.cso', f'{digest}.emuvs{ms2cs.VER}i.cso']
+    return []
+
+
 def complete(path):
     """True for a whole DXBC container; a killed run can leave a truncated file behind."""
     try:
@@ -157,6 +168,7 @@ def converter_id():
     h = hashlib.sha256()
     for name in ('ms2cs.py', 'fix16.py'):
         h.update((TOOLS / name).read_bytes().replace(b'\r\n', b'\n'))
+    h.update(b'index-only' if INDEX_ONLY else b'normal')  # toggling it rebuilds everything
     return h.hexdigest()
 
 
@@ -172,7 +184,9 @@ def prune(outdir, keep):
 
 def run(job):
     tool, outdir, paths = job
-    return subprocess.run([sys.executable, '-I', str(TOOLS / tool), outdir] + paths, capture_output=True, text=True)
+    flags = ['--index-only'] if INDEX_ONLY and tool == 'ms2cs.py' else []
+    return subprocess.run([sys.executable, '-I', str(TOOLS / tool)] + flags + [outdir] + paths,
+                          capture_output=True, text=True)
 
 
 def main():
@@ -193,20 +207,24 @@ def main():
                     tool = classify(container)
                     if tool:
                         inputs[tool].setdefault(container[4:20].hex(), container)
-        keep = {name for tool, unique in inputs.items() for digest in unique for name in outputs(tool, digest)}
+        keep = {name for tool, unique in inputs.items() for digest in unique
+                for name in outputs(tool, digest) + optional_outputs(tool, digest)}
         print(f'removed {prune(outdir, keep)} files the game no longer uses')
         jobs = []
         for tool, unique in inputs.items():
             # Shaders a converter rejected have no outputs, so they are retried; there are few.
             todo = {digest: container for digest, container in unique.items()
-                    if not all(complete(os.path.join(outdir, name)) for name in outputs(tool, digest))}
+                    if not all(complete(os.path.join(outdir, name)) for name in outputs(tool, digest))
+                    # a truncated index-only file would only cost the proxy a failed PSO; rebuild it anyway
+                    or any(os.path.exists(os.path.join(outdir, name)) and not complete(os.path.join(outdir, name))
+                           for name in optional_outputs(tool, digest))}
             print(f'{tool}: {len(unique)} unique shaders, {len(unique) - len(todo)} already converted')
             paths = []
             for digest, container in todo.items():
                 paths.append(os.path.join(tmp, digest + '.dxil'))
                 Path(paths[-1]).write_bytes(container)
             jobs += [(tool, outdir, paths[i:i + 32]) for i in range(0, len(paths), 32)]
-        rejected = []
+        rejected, index_pairs, index_skipped = [], 0, Counter()
         done, total = 0, sum(len(job[2]) for job in jobs)
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             for job, result in zip(jobs, pool.map(run, jobs)):
@@ -214,11 +232,20 @@ def main():
                 if result.returncode and not lines:
                     sys.exit(result.stderr)
                 rejected += lines
+                for line in result.stdout.splitlines():  # ms2cs.py reports its index-only decisions on stdout
+                    if line.strip() == '+ index-only pair':
+                        index_pairs += 1
+                    elif line.strip().startswith('index-only skipped: '):
+                        index_skipped[line.strip()[len('index-only skipped: '):]] += 1
                 done += len(job[2])
                 print(f'\r{done}/{total} shaders', end='', flush=True)  # the proxy's progress bar reads this
     print()
     for line in rejected:
         print('skipped', os.path.basename(line))
+    if INDEX_ONLY and (index_pairs or index_skipped):
+        print(f'index-only pairs: {index_pairs} built, {sum(index_skipped.values())} not eligible (this run)')
+        for reason, n in index_skipped.most_common(8):
+            print(f'  {n:5d}  {reason}')
     count = sum(name.endswith('.cso') for name in os.listdir(outdir))
     print(f'{count} shaders in {outdir}, {len(rejected)} skipped')
 
