@@ -1187,7 +1187,7 @@ def main():
                                                                                   sig_key(vs_out)))
             print('%s -> %s.emucs%d.cso + .emuvs%d.cso (stride %d)' % (path, h, VER, VER,
                                                                      stride_of(info['outputs'], info['half'])))
-          pos_outputs = [el for el in info['outputs'] if el['name'].upper() == 'SV_POSITION']
+            pos_outputs = [el for el in info['outputs'] if el['name'].upper() == 'SV_POSITION']
             if pos_outputs and (len(pos_outputs) < len(info['outputs']) or attrs):
                 try:
                     open(tmp + '.csd.ll', 'w').write(convert_cs(ll, info, depth_only=True))
