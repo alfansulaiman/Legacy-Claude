@@ -886,7 +886,12 @@ static HRESULT CreateEmuPso(ID3D12Device2* dev, std::vector<unsigned char> s, co
     auto find = [&](const char* ver, bool vsStage) {
         return g_replacements.find(std::string(ms.s) + (vsStage ? ".emuvs" : ".emucs") + ver);
     };
-    auto csN = find("7", false), vsN = find("7", true), csI = find("7i", false), vsI = find("7i", true);
+    auto csFull = find("7", false), vsFull = find("7", true);
+    auto csD = find("7d", false), vsD = find("7d", true);
+    auto csI = find("7i", false), vsI = find("7i", true);
+    bool depthOnly = !sh[2].pShaderBytecode && csD != g_replacements.end() && vsD != g_replacements.end();
+    auto& csN = depthOnly ? csD : csFull;
+    auto& vsN = depthOnly ? vsD : vsFull;
     bool haveIdx = g_indexOnly && ers.meshOnVertex && csI != g_replacements.end() && vsI != g_replacements.end();
     bool haveNormal = csN != g_replacements.end() && vsN != g_replacements.end();
     EmuRes* res = nullptr;
