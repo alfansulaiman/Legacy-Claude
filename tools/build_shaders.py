@@ -149,8 +149,11 @@ def outputs(tool, digest):
 
 def optional_outputs(tool, digest):
     """Written only for the mesh shaders that qualify; never required, but never pruned either."""
-    if tool == 'ms2cs.py' and INDEX_ONLY:
-        return [f'{digest}.emucs{ms2cs.VER}i.cso', f'{digest}.emuvs{ms2cs.VER}i.cso']
+    if tool == 'ms2cs.py':
+        out = [f'{digest}.emucs{ms2cs.VER}d.cso', f'{digest}.emuvs{ms2cs.VER}d.cso']
+        if INDEX_ONLY:
+            out += [f'{digest}.emucs{ms2cs.VER}i.cso', f'{digest}.emuvs{ms2cs.VER}i.cso']
+        return out
     return []
 
 
